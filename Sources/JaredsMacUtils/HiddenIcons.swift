@@ -5,10 +5,10 @@ import os
 private let iconsLogger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "jaredsmacutils", category: "icons")
 
 /// A ‹ in the menu bar that brings back the icons macOS hides when they don't fit. On a MacBook with a notch, icons
-/// only go right of the notch, and an app whose menus run past it, like Chrome, takes that room. macOS hides the
-/// leftmost icons then, and gives apps no way to show them. So the arrow puts the app in front with a menu bar of just
-/// its name, the shortest there can be, until you're done with them. control+option+H does the same, for when even
-/// the arrow doesn't fit.
+/// only go right of the notch, and an app whose menus run past it, like Chrome, takes that room. macOS hides icons
+/// then, and gives apps no way to show them. So the arrow puts the app in front with a menu bar of just its name, the
+/// shortest there can be, until you're done with them. control+option+H does the same, for when even the arrow is
+/// hidden, and the arrow moves right by itself when it is (`moveIntoSight`).
 @MainActor
 final class HiddenIcons: NSObject {
     var onChange: (() -> Void)?
@@ -45,11 +45,15 @@ final class HiddenIcons: NSObject {
     private var activationObserver: (any NSObjectProtocol)?
     private var keyMonitor: Any?
     private var hotKey: HotKey?
+    /// What changes the room the icons have: another app's menus, or a display
+    private var roomObservers: [(NotificationCenter, any NSObjectProtocol)] = []
+    private var sightCheck: Task<Void, Never>?
 
     func start() {
         if isEnabled {
             addArrow()
             registerShortcut()
+            watchRoom()
         }
     }
 
@@ -58,8 +62,10 @@ final class HiddenIcons: NSObject {
         if enabled {
             addArrow()
             registerShortcut()
+            watchRoom()
         } else {
             hide(returning: true, "the arrow turned off")
+            stopWatchingRoom()
             removeArrow()
             unregisterShortcut()
         }
@@ -94,7 +100,8 @@ final class HiddenIcons: NSObject {
         let window = arrow?.button?.window
         let place = "\(window?.frame.debugDescription ?? "nowhere")"
             + (window?.occlusionState.contains(.visible) == true ? "" : ", hidden itself")
-        iconsLogger.notice("Showing hidden icons over \(over, privacy: .public), the arrow at \(place, privacy: .public)")
+        iconsLogger.notice(
+            "Showing hidden icons over \(over, privacy: .public), the arrow at \(place, privacy: .public)")
     }
 
     /// - Parameters:
@@ -211,12 +218,29 @@ final class HiddenIcons: NSObject {
     }
 
     /// Where the arrow starts: just left of the system icons, like sound, battery and Wi-Fi, and right of other apps'
-    /// icons, which macOS hides first. macOS lays icons out by the spots it keeps for them, higher further left, and
-    /// puts any without one left of those. Control Center keeps the system icons' spots. Its own icon and the clock
-    /// stay at the right end whatever theirs, and 0 is the right end.
+    /// icons. macOS lays icons out by the spots it keeps for them, higher further left, and puts any without one left
+    /// of those. Control Center keeps the system icons' spots. Its own icon and the clock stay at the right end
+    /// whatever theirs, and 0 is the right end.
     nonisolated static func startingPosition(controlCenter settings: [String: Any]) -> Double {
+        systemSpots(controlCenter: settings).max().map { $0 + 1 } ?? 0
+    }
+
+    /// Where the arrow moves when macOS hides it: just left of the highest system icon right of where it was, and
+    /// inside the room the icons that show have, or at the right end, beside Spotlight, if there's none. Spots run
+    /// roughly as points from the right end, so one further out than the room is likely hidden too, though which
+    /// icons macOS hides isn't plain: with Chrome in front on a 13-inch MacBook Air, the arrow at 459 and the sound
+    /// icon at 458 hid while another app's icon between them stayed, and on GitHub's runner an icon at 600 stayed
+    /// while one at 400 hid.
+    nonisolated static func positionInSight(from position: Double, room: Double,
+                                            controlCenter settings: [String: Any]) -> Double {
+        let limit = min(position, room)
+        return systemSpots(controlCenter: settings).filter { $0 + 1 < limit }.max().map { $0 + 1 } ?? 1
+    }
+
+    /// The spots of the system icons that show, apart from Control Center's own and the clock
+    private nonisolated static func systemSpots(controlCenter settings: [String: Any]) -> [Double] {
         let prefix = "NSStatusItem Preferred Position "
-        let spots = settings.compactMap { key, value -> Double? in
+        return settings.compactMap { key, value -> Double? in
             guard key.hasPrefix(prefix) else { return nil }
             let name = key.dropFirst(prefix.count)
             // Not turned off in the menu bar, under macOS 26's name or the one before
@@ -226,7 +250,86 @@ final class HiddenIcons: NSObject {
             guard isShown, !name.hasPrefix("BentoBox"), !name.hasPrefix("Clock") else { return nil }
             return (value as? NSNumber)?.doubleValue
         }
-        return spots.max().map { $0 + 1 } ?? 0
+    }
+
+    // MARK: Staying in sight
+
+    private func watchRoom() {
+        guard roomObservers.isEmpty else { return }
+        let workspace = NSWorkspace.shared.notificationCenter, local = NotificationCenter.default
+        let look: @Sendable (Notification) -> Void = { [weak self] _ in
+            MainActor.assumeIsolated { self?.lookSoon() }
+        }
+        roomObservers = [
+            (workspace, workspace.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil,
+                                              queue: .main, using: look)),
+            (local, local.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil,
+                                      queue: .main, using: look)),
+        ]
+        lookSoon()
+    }
+
+    private func stopWatchingRoom() {
+        for (center, observer) in roomObservers { center.removeObserver(observer) }
+        roomObservers = []
+        sightCheck?.cancel()
+        sightCheck = nil
+    }
+
+    /// Once the menu bar has settled, whether macOS hid the arrow, and still a moment later, so an icon caught moving
+    /// doesn't count
+    private func lookSoon() {
+        sightCheck?.cancel()
+        sightCheck = Task { @MainActor [weak self] in
+            var room = 0.0
+            for wait in [1000, 500] {
+                try? await Task.sleep(for: .milliseconds(wait))
+                guard !Task.isCancelled, let self, self.isEnabled, !self.isShowing,
+                      case .hidden(let left)? = self.sight() else { return }
+                room = left
+            }
+            self?.moveIntoSight(room: room)
+        }
+    }
+
+    /// Whether macOS shows the arrow, from the window list, which says that much without Screen Recording. Nil when
+    /// it can't tell, as when its window isn't in the list, or no icon shows, as in full screen.
+    private func sight() -> MenuBarSight.Sight? {
+        guard let window = arrow?.button?.window, let screen = window.screen ?? NSScreen.main,
+              let primary = NSScreen.screens.first else { return nil }
+        let flip = { (frame: CGRect) in MenuBarSight.flip(frame, primaryHeight: primary.frame.height) }
+        let windows = MenuBarSight.statusWindows()
+        let sight = MenuBarSight.sight(of: flip(window.frame), number: window.windowNumber, among: windows,
+                                       screen: flip(screen.frame))
+        let frame = flip(window.frame)
+        let seen = window.occlusionState.contains(.visible) ? "visible" : "occluded"
+        let says = sight.map { "\($0)" } ?? "can't tell"
+        iconsLogger.debug("""
+            Arrow: window \(window.windowNumber) x=\(Int(frame.minX)) y=\(Int(frame.minY)) w=\(Int(frame.width)) \
+            h=\(Int(frame.height)), \(seen, privacy: .public), \(says, privacy: .public), \(windows.count) in the list
+            """)
+        return sight
+    }
+
+    /// Moves the arrow right, past system icons, until it's in the room the icons have, and keeps it there as if
+    /// dragged. Never left again by itself, so it doesn't hop as apps come and go.
+    private func moveIntoSight(room: Double) {
+        let from = UserDefaults.standard.object(forKey: Self.positionKey) as? Double ?? 0
+        let to = Self.positionInSight(from: from, room: room, controlCenter: Self.controlCenterSettings())
+        let front = NSWorkspace.shared.frontmostApplication?.localizedName ?? "another app"
+        guard to < from, let arrow else {
+            return iconsLogger.notice("Hidden with \(front, privacy: .public) in front, the arrow is right already")
+        }
+        iconsLogger.notice("""
+            macOS hid the arrow at \(from) with \(front, privacy: .public) in front, leaving icons \(Int(room)) \
+            points: it moves right, to \(to)
+            """)
+        // macOS reads the spot when the arrow is added
+        NSStatusBar.system.removeStatusItem(arrow)
+        self.arrow = nil
+        UserDefaults.standard.set(to, forKey: Self.positionKey)
+        addArrow()
+        lookSoon()  // in case it's still hidden there
     }
 
     private static func controlCenterSettings() -> [String: Any] {
@@ -443,5 +546,69 @@ struct RevealWatch {
         let height = max(barHeight, 24)
         return point.x >= screen.minX && point.x <= screen.maxX
             && point.y <= screen.maxY && point.y >= screen.maxY - height - 6
+    }
+}
+
+/// Whether macOS shows a menu bar icon, from the window list. On macOS 26 the list names Control Center as the owner
+/// of every app's icons, and an icon macOS hid for want of room is still in it, off screen.
+struct MenuBarSight {
+    struct Window: Equatable {
+        let number: Int
+        /// From the top left of the main display, as the window list has it
+        let frame: CGRect
+        let isOnScreen: Bool
+    }
+
+    enum Sight: Equatable, CustomStringConvertible {
+        case shown
+        /// With the room the icons that show have, in points from the right end of the menu bar
+        case hidden(room: Double)
+
+        var description: String {
+            switch self {
+            case .shown: "shown"
+            case .hidden(let room): "hidden, \(Int(room)) points for the icons that show"
+            }
+        }
+    }
+
+    /// - Parameters:
+    ///   - icon: the icon's frame as its app sees it, in the window list's terms
+    ///   - number: its window number as its app sees it
+    ///   - screen: its display's frame, in the window list's terms
+    static func sight(of icon: CGRect, number: Int, among windows: [Window], screen: CGRect) -> Sight? {
+        // This display's menu bar
+        let bar = windows.filter {
+            $0.frame.midX >= screen.minX && $0.frame.midX <= screen.maxX && abs($0.frame.minY - screen.minY) < 2
+                && $0.frame.height <= 60
+        }
+        let mine = bar.first { $0.number == number }
+            ?? bar.first { abs($0.frame.minX - icon.minX) < 1 && abs($0.frame.width - icon.width) < 1 }
+        guard let mine else { return nil }
+        if mine.isOnScreen { return .shown }
+        // None show while the menu bar is hidden, as in full screen
+        guard let left = bar.filter(\.isOnScreen).map(\.frame.minX).min() else { return nil }
+        return .hidden(room: screen.maxX - left)
+    }
+
+    /// From Cocoa's terms, up from the bottom left of the main display, to the window list's
+    static func flip(_ frame: CGRect, primaryHeight: CGFloat) -> CGRect {
+        CGRect(x: frame.minX, y: primaryHeight - frame.maxY, width: frame.width, height: frame.height)
+    }
+
+    /// Every menu bar icon's window, shown or not
+    static func statusWindows() -> [Window] {
+        let level = Int(CGWindowLevelForKey(.statusWindow))
+        guard let list = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else {
+            return []
+        }
+        return list.compactMap { info in
+            guard info[kCGWindowLayer as String] as? Int == level,
+                  let number = info[kCGWindowNumber as String] as? Int,
+                  let bounds = info[kCGWindowBounds as String] as? NSDictionary,
+                  let frame = CGRect(dictionaryRepresentation: bounds as CFDictionary) else { return nil }
+            let isOnScreen = info[kCGWindowIsOnscreen as String] as? Bool ?? false
+            return Window(number: number, frame: frame, isOnScreen: isOnScreen)
+        }
     }
 }
